@@ -7,6 +7,7 @@ export interface SentenceResult {
   containment: number;
   jaccard: number;
   char_ngram: number;
+  semantic: number;
   source_index: number;
   severity: "low" | "medium" | "high";
 }

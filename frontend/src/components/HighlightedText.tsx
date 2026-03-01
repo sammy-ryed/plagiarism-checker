@@ -107,8 +107,9 @@ export default function HighlightedText({ sentences, sources }: Props) {
                   </a>
                 )}
                 <div className="mt-2 grid grid-cols-2 gap-x-3 gap-y-0.5 text-slate-500">
-                  <span>Cosine: {tooltip.sentence.cosine.toFixed(1)}%</span>
+                  <span>Semantic: {(tooltip.sentence.semantic ?? 0).toFixed(1)}%</span>
                   <span>Contain: {tooltip.sentence.containment.toFixed(1)}%</span>
+                  <span>Cosine: {tooltip.sentence.cosine.toFixed(1)}%</span>
                   <span>N-gram: {tooltip.sentence.jaccard.toFixed(1)}%</span>
                   <span>Char: {tooltip.sentence.char_ngram.toFixed(1)}%</span>
                 </div>

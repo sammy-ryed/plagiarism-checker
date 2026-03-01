@@ -1,21 +1,38 @@
 """
-engine.py – Similarity algorithms (works fully offline)
+engine.py – Similarity algorithms (works fully offline, semantic model is optional)
 
-Accuracy improvements over v1:
-  1. Lemmatisation     – WordNetLemmatizer normalises "running/ran/runs" → "run"
-  2. Containment score – |A∩B|/|A|  catches short copied phrases inside long sources
-                         where Jaccard would be diluted by source length
-  3. Char n-gram sim   – 4-char sliding window catches near-copies / minor word changes
-  4. Sentence-to-sentence comparison – each source abstract is split into sentences;
-     input sentence is compared to EVERY source sentence, not the whole blob
-  5. Revised weights   – cosine 35% + containment 30% + word-Jaccard 20% + char-ngram 15%
-  6. 75th-percentile overall score – correctly weights documents that are partially copied
-     without being dragged down by the genuinely original sentences
+Accuracy improvements over v2:
+  v3.1  BERT semantic similarity  – sentence-transformers all-MiniLM-L6-v2 (~90 MB,
+         downloaded once).  Catches parophrase / synonym substitution that lexical
+         methods miss entirely.  Contributes 35 % of the combined score.
+  v3.2  Sliding-window passage comparison – input sentences are also compared in
+         overlapping 2- and 3-sentence windows.  Paragraph-level copying that
+         hides across multiple individually-innocent sentences is now detected.
+  v3.3  5-word shingle similarity (Winnowing / Turnitin-style) – a 5-word exact
+         shingle match is near-impossible by chance; blended into char-ngram score.
+  v3.4  Richer source chunks – source abstracts now produce individual sentences
+         AND consecutive sentence pairs, so passage-level source matches are found.
+  v3.5  Max-sentence safety-floor – a document with even one ≥90 % sentence is
+         guaranteed at least 60 % overall score, preventing dilution by original text.
+
+Previous improvements (v2):
+  1. Lemmatisation (WordNetLemmatizer + POS tagging)
+  2. Containment score  |A∩B|/|A|
+  3. Char 4-gram similarity
+  4. Sentence-to-sentence comparison (not sentence-vs-whole-abstract)
+  5. 75th-percentile + mean overall score
 """
 
 import re
 import string
 from typing import List, Dict, Any
+
+# torch MUST be imported before numpy on Windows to avoid c10.dll DLL conflict.
+# If sentence-transformers is not installed this is a no-op.
+try:
+    import torch  # noqa: F401
+except Exception:
+    pass
 
 import numpy as np
 import nltk
@@ -211,8 +228,115 @@ def batch_tfidf_cosine(query: str, corpus: List[str]) -> List[float]:
 #   char_ngram  15%  – catches near-copies and minor paraphrasing
 # ---------------------------------------------------------------------------
 
-def combined_score(cosine: float, containment: float, word_jac: float, char_jac: float) -> float:
+def combined_score(
+    cosine: float,
+    containment: float,
+    word_jac: float,
+    char_jac: float,
+    semantic: float = 0.0,
+) -> float:
+    """
+    5-component weighted score.
+
+    With semantic model available (preferred):
+      semantic     35 %  – BERT cosine; catches paraphrases lexical methods miss
+      containment  25 %  – bigram containment; short phrase copied into long source
+      cosine       20 %  – TF-IDF; global topic overlap
+      word_ngram   12 %  – lemmatised 2+3-gram Jaccard
+      char_ngram    8 %  – 4-char Jaccard; near-copy / one-word substitutions
+
+    Without semantic model (graceful fallback to v2 lexical weights):
+      cosine 35 % + containment 30 % + word_ngram 20 % + char_ngram 15 %
+    """
+    if semantic > 0.0:
+        return (
+            0.35 * semantic
+            + 0.25 * containment
+            + 0.20 * cosine
+            + 0.12 * word_jac
+            + 0.08 * char_jac
+        )
     return 0.35 * cosine + 0.30 * containment + 0.20 * word_jac + 0.15 * char_jac
+
+
+# ---------------------------------------------------------------------------
+# Semantic similarity via sentence-transformers (BERT)
+# ---------------------------------------------------------------------------
+
+def _get_semantic_model():
+    """Lazy-load all-MiniLM-L6-v2 (~90 MB, downloaded once to cache)."""
+    global _semantic_model, _semantic_model_tried
+    if _semantic_model_tried:
+        return _semantic_model
+    _semantic_model_tried = True
+    try:
+        from sentence_transformers import SentenceTransformer  # noqa: PLC0415
+        _semantic_model = SentenceTransformer("all-MiniLM-L6-v2")
+    except Exception:
+        _semantic_model = None
+    return _semantic_model
+
+
+def batch_semantic_cosine(query: str, corpus: List[str]) -> List[float]:
+    """
+    Encode query + all corpus items in ONE forward pass and return cosine scores.
+    Much faster than encoding each pair separately.
+    Returns all-zeros if sentence-transformers is not installed.
+    """
+    if not corpus:
+        return []
+    model = _get_semantic_model()
+    if model is None:
+        return [0.0] * len(corpus)
+    try:
+        all_texts = [query] + corpus
+        embs = model.encode(all_texts, convert_to_numpy=True, show_progress_bar=False)
+        scores = cosine_similarity(embs[0:1], embs[1:]).flatten()
+        return [max(0.0, float(s)) for s in scores]
+    except Exception:
+        return [0.0] * len(corpus)
+
+
+# ---------------------------------------------------------------------------
+# K-word shingle similarity  (Winnowing / Turnitin-style)
+# A 5-word exact shingle match is almost impossible by chance —
+# extremely strong evidence of verbatim copying.
+# ---------------------------------------------------------------------------
+
+def shingle_similarity(text_a: str, text_b: str, k: int = 5) -> float:
+    """
+    K-word shingle Jaccard similarity (default k=5).
+    Falls back to word_ngram_similarity when texts are too short.
+    """
+    toks_a = tokenize_and_lemmatize(text_a)
+    toks_b = tokenize_and_lemmatize(text_b)
+    if len(toks_a) < k or len(toks_b) < k:
+        return word_ngram_similarity(text_a, text_b)
+    s_a = set(ngrams(toks_a, k))
+    s_b = set(ngrams(toks_b, k))
+    return jaccard_similarity(s_a, s_b)
+
+
+# ---------------------------------------------------------------------------
+# Sliding-window passage builder
+# Comparing consecutive sentences together catches paragraph-level copying
+# that per-sentence comparison misses when each sentence alone scores low.
+# ---------------------------------------------------------------------------
+
+def build_sliding_windows(
+    sentences: List[str],
+    sizes: List[int] = [2, 3],
+) -> List[tuple]:
+    """
+    Returns list of (window_text, [sent_indices]) for every overlapping window
+    of the given sizes across the sentence list.
+    """
+    windows: List[tuple] = []
+    for size in sizes:
+        for i in range(len(sentences) - size + 1):
+            wtext = " ".join(sentences[i : i + size])
+            windows.append((wtext, list(range(i, i + size))))
+    return windows
 
 
 # ---------------------------------------------------------------------------
@@ -223,15 +347,25 @@ def combined_score(cosine: float, containment: float, word_jac: float, char_jac:
 
 def _build_source_chunks(doc: Dict[str, Any]) -> List[str]:
     """
-    Break a source document into sentence-level chunks for fine-grained comparison.
-    Returns: list of (sentence or title) strings.
+    Break a source document into chunks for fine-grained comparison.
+    Returns:
+      • Individual sentences from the abstract
+      • Overlapping 2-sentence windows from the abstract
+        (catches passage-level matches invisible at single-sentence level)
+      • The document title
     """
     chunks: List[str] = []
     abstract = doc.get("abstract", "")
     title = doc.get("title", "")
     if abstract:
         sents = tokenize_sentences(abstract)
-        chunks.extend(sents if sents else [abstract])
+        if sents:
+            chunks.extend(sents)
+            # Add consecutive sentence pairs as extra chunks
+            for i in range(len(sents) - 1):
+                chunks.append(sents[i] + " " + sents[i + 1])
+        else:
+            chunks.append(abstract)
     if title:
         chunks.append(title)
     return [c for c in chunks if c.strip()]
@@ -327,43 +461,98 @@ def analyse_text(
     # ---------- sentence-level analysis ----------
     sentence_results: List[SentenceResult] = []
     all_sentence_scores: List[float] = []
+    # Store mutable best-score dicts so sliding-window phase can boost them
+    sentence_store: List[Dict[str, Any]] = []
 
     for sent in sentences:
         best_cosine = 0.0
         best_containment = 0.0
         best_wjac = 0.0
         best_cjac = 0.0
+        best_semantic = 0.0
         best_source_idx = -1
         best_combined = 0.0
 
         if chunk_texts:
             cosine_scores = batch_tfidf_cosine(sent, chunk_texts)
-            for chunk_pos, (cos_score, (doc_idx, chunk_text)) in enumerate(
-                zip(cosine_scores, all_chunks)
-            ):
+            sem_scores = batch_semantic_cosine(sent, chunk_texts)  # BERT
+            for chunk_pos, (doc_idx, chunk_text) in enumerate(all_chunks):
+                cos = cosine_scores[chunk_pos]
+                sem = sem_scores[chunk_pos] if sem_scores else 0.0
                 cont = containment_score(sent, chunk_text)
                 wjac = word_ngram_similarity(sent, chunk_text)
                 cjac = char_ngram_similarity(sent, chunk_text)
-                comb = combined_score(cos_score, cont, wjac, cjac)
+                # Shingle bonus: add 5-word shingle score if texts are long enough
+                shing = shingle_similarity(sent, chunk_text, k=5)
+                # Merge shingle into char_ngram — takes the higher of the two
+                cjac = max(cjac, shing * 0.8)
+                comb = combined_score(cos, cont, wjac, cjac, sem)
                 if comb > best_combined:
                     best_combined = comb
-                    best_cosine = cos_score
+                    best_cosine = cos
                     best_containment = cont
                     best_wjac = wjac
                     best_cjac = cjac
+                    best_semantic = sem
                     best_source_idx = doc_idx
 
-        all_sentence_scores.append(best_combined)
+        entry = {
+            "combined": best_combined,
+            "cosine": best_cosine,
+            "containment": best_containment,
+            "jaccard": best_wjac,
+            "char_ngram": best_cjac,
+            "semantic": best_semantic,
+            "source_idx": best_source_idx,
+        }
+        sentence_store.append(entry)
+
+    # ---------- sliding-window boost ----------
+    # Compare overlapping 2- and 3-sentence passages against source chunks.
+    # A passage may score high even when individual sentences score low
+    # (common in paraphrase/lightly-edited copying that distributes the
+    # overlap across multiple sentences).
+    if len(sentences) >= 2 and chunk_texts:
+        for window_text, sent_indices in build_sliding_windows(sentences, sizes=[2, 3]):
+            win_cos = batch_tfidf_cosine(window_text, chunk_texts)
+            win_sem = batch_semantic_cosine(window_text, chunk_texts)
+            for pos, (doc_idx, chunk_text) in enumerate(all_chunks):
+                cos = win_cos[pos]
+                sem = win_sem[pos] if win_sem else 0.0
+                cont = containment_score(window_text, chunk_text)
+                wjac = word_ngram_similarity(window_text, chunk_text)
+                cjac = char_ngram_similarity(window_text, chunk_text)
+                comb = combined_score(cos, cont, wjac, cjac, sem)
+                # Only propagate to constituent sentences if the window is a
+                # significantly stronger match than what the sentence found alone.
+                # Apply a 0.90 discount so a window match never inflates more
+                # than being 90 % as believable as a direct sentence match.
+                boosted = comb * 0.90
+                for sent_idx in sent_indices:
+                    if boosted > sentence_store[sent_idx]["combined"]:
+                        sentence_store[sent_idx]["combined"] = boosted
+                        sentence_store[sent_idx]["source_idx"] = doc_idx
+                        if sem > sentence_store[sent_idx]["semantic"]:
+                            sentence_store[sent_idx]["semantic"] = sem
+                        if cos > sentence_store[sent_idx]["cosine"]:
+                            sentence_store[sent_idx]["cosine"] = cos
+                        if cont > sentence_store[sent_idx]["containment"]:
+                            sentence_store[sent_idx]["containment"] = cont
+
+    # Build final sentence_results from sentence_store
+    for sent, entry in zip(sentences, sentence_store):
+        all_sentence_scores.append(entry["combined"])
         sentence_results.append(
             {
                 "text": sent,
-                "score": round(best_combined * 100, 1),
-                "cosine": round(best_cosine * 100, 1),
-                "containment": round(best_containment * 100, 1),
-                "jaccard": round(best_wjac * 100, 1),
-                "char_ngram": round(best_cjac * 100, 1),
-                "source_index": best_source_idx,
-                "severity": _severity(best_combined),
+                "score": round(entry["combined"] * 100, 1),
+                "cosine": round(entry["cosine"] * 100, 1),
+                "containment": round(entry["containment"] * 100, 1),
+                "jaccard": round(entry["jaccard"] * 100, 1),
+                "char_ngram": round(entry["char_ngram"] * 100, 1),
+                "semantic": round(entry["semantic"] * 100, 1),
+                "source_index": entry["source_idx"],
+                "severity": _severity(entry["combined"]),
             }
         )
 
@@ -375,11 +564,14 @@ def analyse_text(
 
         if chunk_texts:
             cosine_scores = batch_tfidf_cosine(para, chunk_texts)
-            for cos_score, (doc_idx, chunk_text) in zip(cosine_scores, all_chunks):
+            sem_scores = batch_semantic_cosine(para, chunk_texts)
+            for pos, (doc_idx, chunk_text) in enumerate(zip(cosine_scores, [c[1] for c in all_chunks])):
+                cos = cosine_scores[pos]
+                sem = sem_scores[pos] if sem_scores else 0.0
                 cont = containment_score(para, chunk_text)
                 wjac = word_ngram_similarity(para, chunk_text)
                 cjac = char_ngram_similarity(para, chunk_text)
-                comb = combined_score(cos_score, cont, wjac, cjac)
+                comb = combined_score(cos, cont, wjac, cjac, sem)
                 if comb > best_combined:
                     best_combined = comb
                     best_src_idx = doc_idx
@@ -394,16 +586,19 @@ def analyse_text(
         )
 
     # ---------- overall score ----------
-    # Use 75th percentile of sentence scores rather than mean.
-    # This gives a conservative-but-fair reading: a document with 25% of sentences
-    # copied will score roughly that %, while genuinely original sentences don't
-    # drag the score down to near zero.
+    # Formula: 60% × p75 + 40% × mean
+    # Extra rule: if ANY sentence scores ≥90 % (near-verbatim), pull overall
+    # score up to at least 60 % — catches documents that copy one paragraph
+    # verbatim inside otherwise original writing.
     if all_sentence_scores:
-        overall = float(np.percentile(all_sentence_scores, 75)) * 100
-        # Also compute mean for reference
-        mean_score = float(np.mean(all_sentence_scores)) * 100
-        # Blend: 60% p75 + 40% mean — reasonable balance
-        overall = 0.60 * overall + 0.40 * mean_score
+        p75   = float(np.percentile(all_sentence_scores, 75)) * 100
+        mean_ = float(np.mean(all_sentence_scores)) * 100
+        overall = 0.60 * p75 + 0.40 * mean_
+        max_sent = max(all_sentence_scores) * 100
+        if max_sent >= 90.0:
+            overall = max(overall, 60.0)
+        elif max_sent >= 75.0:
+            overall = max(overall, overall * 1.15)  # 15 % boost
     else:
         overall = 0.0
 
